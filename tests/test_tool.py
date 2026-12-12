@@ -296,3 +296,99 @@ def test_policy_violations_are_not_reported_not_empty() -> None:
     tool = PalveronGovernanceTool(_config(), client=_StubClient(response))
     result = tool.verify("hello")
     assert result.policy_violations is None
+
+
+# ── checked: only a readable verdict of the gateway (E1) ──────────────────
+
+# Every verdict value /api/v1/verify sends, plus the ALLOWED alias, and the
+# action the tool maps it to.
+_GATEWAY_VERDICTS = {
+    "PASSED": "ALLOW",
+    "ALLOWED": "ALLOW",
+    "FLAGGED": "FLAGGED",
+    "MODIFIED": "MODIFY",
+    "ANONYMIZED": "ANONYMIZED",
+    "REDACTED": "REDACTED",
+    "BLOCKED": "BLOCK",
+    "PENDING_APPROVAL": "REQUIRE_APPROVAL",
+}
+
+
+@pytest.mark.parametrize("value", sorted(_GATEWAY_VERDICTS))
+def test_every_gateway_verdict_is_checked(value: str) -> None:
+    # Counter-player of the no-verdict cases below.
+    response = _StubResponse(decision=_StubDecision(value), output="masked", reason="rule")
+    result = PalveronGovernanceTool(_config(), client=_StubClient(response)).verify("hello")
+    assert result.decision == _GATEWAY_VERDICTS[value]
+    assert result.checked is True
+    assert result.reason == "rule"
+
+
+@pytest.mark.parametrize(
+    "value", ["ERROR", "RATE_LIMITED", "FUTURE_VARIANT_X", "", "POLICY_CHANGE", "ALLOW", "PASS", "MODIFY"]
+)
+def test_an_answer_that_is_no_verdict_is_block_and_not_checked(value: str) -> None:
+    response = _StubResponse(decision=_StubDecision(value), output="x")
+    result = PalveronGovernanceTool(_config(fail_open=True), client=_StubClient(response)).verify("hello")
+    assert result.decision == "BLOCK"
+    assert result.checked is False
+    assert result.modified_content is None
+    assert result.reason is not None
+    assert result.reason.startswith("gateway_error: not checked:")
+    assert f"decision {value or 'none'}" in result.reason
+
+
+@pytest.mark.parametrize("trace", ["", None, 17])
+def test_a_verdict_value_without_its_trace_is_not_checked(trace: Any) -> None:
+    # palveron-sdk 1.1.0 synthesises BLOCKED from a 403 without a decision.
+    response = _StubResponse(decision=_StubDecision("BLOCKED"), trace_id=trace)
+    result = PalveronGovernanceTool(_config(), client=_StubClient(response)).verify("hello")
+    assert result.decision == "BLOCK"
+    assert result.checked is False
+    assert result.trace_id == ""
+
+
+def test_a_masked_verdict_with_unreadable_text_is_not_checked() -> None:
+    response = _StubResponse(decision=_StubDecision("ANONYMIZED"), output={"text": "x"})  # type: ignore[arg-type]
+    result = PalveronGovernanceTool(_config(), client=_StubClient(response)).verify("hello")
+    assert result.decision == "BLOCK"
+    assert result.checked is False
+    assert result.modified_content is None
+    assert result.reason is not None
+    assert "masked text in the answer is not readable" in result.reason
+
+
+# ── an error body never makes verify() raise (E2) ─────────────────────────
+
+
+def test_structured_error_reason_is_text_and_block() -> None:
+    error = {"code": "forbidden", "message": "Not allowed", "request_id": "req-9"}
+    response = _StubResponse(decision=_StubDecision("BLOCKED"), trace_id="", reason=error)  # type: ignore[arg-type]
+    result = PalveronGovernanceTool(_config(fail_open=True), client=_StubClient(response)).verify("hello")
+    assert result.decision == "BLOCK"
+    assert result.checked is False
+    assert isinstance(result.reason, str)
+    assert result.reason.startswith("gateway_error: not checked: Not allowed (code: forbidden, request_id: req-9)")
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        ({"code": "forbidden"}, "code: forbidden"),
+        ({"message": "Nope"}, "Nope"),
+        ({"message": "Nope", "field": "prompt"}, '{"field": "prompt", "message": "Nope"}'),
+        (["a", 1], '["a", 1]'),
+        (42, "42"),
+    ],
+)
+def test_any_non_text_reason_becomes_text_without_losing_parts(reason: Any, text: str) -> None:
+    response = _StubResponse(decision=_StubDecision("ERROR"), reason=reason)
+    result = PalveronGovernanceTool(_config(), client=_StubClient(response)).verify("hello")
+    assert result.checked is False
+    assert result.reason == f"gateway_error: not checked: {text} (decision ERROR)"
+
+
+def test_an_empty_answer_names_that_it_carries_no_verdict() -> None:
+    response = _StubResponse(decision=_StubDecision("BLOCKED"), trace_id="", reason={})  # type: ignore[arg-type]
+    result = PalveronGovernanceTool(_config(), client=_StubClient(response)).verify("hello")
+    assert result.reason == "gateway_error: not checked: the answer carries no verdict (decision BLOCKED)"

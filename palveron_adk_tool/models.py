@@ -27,9 +27,10 @@ the SDK adds ``RATE_LIMITED`` for an HTTP 429. The tool maps them to:
                           use ``modified_content``
 * ``REDACTED``         — Palveron's built-in protection masked a credential;
                           use ``modified_content``
-* ``BLOCK``            — do not proceed (covers gateway ``BLOCKED``,
-                          ``RATE_LIMITED``, an unknown value and every error;
-                          ``reason`` carries the detail)
+* ``BLOCK``            — do not proceed (covers gateway ``BLOCKED`` and every
+                          answer that is no verdict — ``RATE_LIMITED``, the
+                          SDK's ``ERROR``, an unknown value, an empty or error
+                          body — and every error; ``reason`` carries the detail)
 * ``REQUIRE_APPROVAL`` — pause and route to human review
 
 ``ANONYMIZED`` and ``REDACTED`` need ``palveron-sdk`` 1.2.0 or newer. With
@@ -68,11 +69,12 @@ class GovernanceConfig(BaseModel):
     fail_open: bool = Field(
         default=True,
         description=(
-            "Applies only when the gateway cannot be reached (timeout, network error, open circuit, "
-            "gateway 5xx). True: the result is ALLOW with checked=False and reason 'gateway_error: not checked ...', "
-            "so the agent can proceed unchecked. False: the result is BLOCK. Every other error "
-            "(a rejected request, a programming error before sending) is always BLOCK. "
-            "Regulated deployments (DORA, healthcare) should set False."
+            "Applies only when the gateway cannot be reached or answers with a server error (timeout, "
+            "network error, open circuit, any gateway 5xx — including a 503 when the gateway could not "
+            "record the trace). True: the content goes through unchecked — the result is ALLOW with "
+            "checked=False and reason 'gateway_error: not checked ...'. False: the result is BLOCK. "
+            "Every other error (a rejected request, an answer that is no verdict, a programming error "
+            "before sending) is always BLOCK. Regulated deployments (DORA, healthcare) should set False."
         ),
     )
     timeout_seconds: float = Field(
@@ -107,8 +109,9 @@ class GovernanceResult(BaseModel):
     * ``BLOCK``                              — do not proceed; ``reason`` explains why
     * ``REQUIRE_APPROVAL``                   — pause; route ``trace_id`` to human review queue
 
-    ``checked`` is False whenever no verdict was obtained — a fail-open
-    ``ALLOW`` is then visibly unchecked.
+    ``checked`` is True exactly when the gateway returned a readable verdict on
+    this content; otherwise ``decision`` is ``BLOCK`` — or ``ALLOW`` under
+    ``fail_open`` — and visibly unchecked.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -137,8 +140,10 @@ class GovernanceResult(BaseModel):
     checked: bool = Field(
         default=False,
         description=(
-            "True only when the gateway returned a verdict on this content. False when no verdict "
-            "was obtained (gateway not reachable, request rejected, rate-limited, error before sending); "
+            "True exactly when the gateway returned a readable verdict on this content (PASSED, "
+            "ALLOWED, FLAGGED, MODIFIED, ANONYMIZED, REDACTED, PENDING_APPROVAL or BLOCKED, with its "
+            "trace_id). False for every other outcome (the SDK's ERROR or an unknown value, an empty or "
+            "error body, rate limit, gateway not reachable, request rejected, error before sending); "
             "then 'decision' is a fallback, not a check result."
         ),
     )

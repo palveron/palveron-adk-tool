@@ -96,7 +96,7 @@ Send attestation requests through the tool before they reach the verifier round:
 GovernanceConfig(
     api_key="pv_live_...",                 # required; load from secret manager
     base_url="https://gateway.palveron.com",
-    fail_open=True,                        # only for an unreachable gateway; False → DORA/healthcare
+    fail_open=True,                        # unreachable gateway or 5xx → ALLOW unchecked; False → DORA/healthcare
     timeout_seconds=5.0,
     agent_id="flare-defi-agent-001",
     metadata={"source": "flare-ai-kit", "protocol": "sparkdex"},
@@ -105,11 +105,11 @@ GovernanceConfig(
 
 `agent_id` is sent as `metadata["agent_id"]`, so the gateway assigns the trace to that agent of your project (it overrides an `agent_id` key in `metadata`).
 
-`fail_open` applies **only** when the gateway cannot be reached (timeout, network error, open circuit breaker, gateway 5xx):
-- `True` — the result is `ALLOW` with `checked=False` and `reason="gateway_error: not checked, gateway not reachable (fail_open): ..."`; the agent proceeds unchecked.
+`fail_open` applies **only** when the gateway cannot be reached or answers with a server error (timeout, network error, open circuit breaker, any gateway 5xx — including a 503 when the gateway could not record the trace):
+- `True` — the content goes through **unchecked**: the result is `ALLOW` with `checked=False` and `reason="gateway_error: not checked, gateway not reachable (fail_open): ..."`.
 - `False` — the result is `BLOCK`. Use for regulated entities; never trade compliance for uptime.
 
-Every other error is `BLOCK` with `checked=False`, whatever `fail_open` says: a request the gateway rejects (invalid API key, bad request) and any error before the request is sent (`reason="client_error: not checked, ..."`).
+Every other error is `BLOCK` with `checked=False`, whatever `fail_open` says: a request the gateway rejects (invalid API key, bad request), an answer that is no verdict (see below) and any error before the request is sent (`reason="client_error: not checked, ..."`).
 
 ## GovernanceResult
 
@@ -119,7 +119,7 @@ class GovernanceResult(BaseModel):
     trace_id: str
     modified_content: str | None   # for MODIFY, ANONYMIZED, REDACTED
     reason: str | None
-    checked: bool                  # False when no verdict was obtained
+    checked: bool                  # True only for a readable verdict of the gateway
     policy_violations: list[str] | None   # always None: not reported (see below)
     attestation_status: Literal["PENDING", "ANCHORED", "LOCAL_ONLY", "FAILED", "SKIPPED"] | None
 
@@ -141,9 +141,11 @@ Decision mapping from the gateway:
 | `ANONYMIZED` | `ANONYMIZED` | Personal data masked — use `modified_content` |
 | `REDACTED` | `REDACTED` | Credential masked — use `modified_content` |
 | `BLOCKED` | `BLOCK` | Stop |
-| `RATE_LIMITED` | `BLOCK` | Stop, backoff (`checked=False`) |
 | `PENDING_APPROVAL` | `REQUIRE_APPROVAL` | Pause, route to review |
-| anything else | `BLOCK` | Fail-closed |
+| `RATE_LIMITED` | `BLOCK` | Stop, backoff (`checked=False`) |
+| anything else | `BLOCK` | Fail-closed (`checked=False`) |
+
+`checked` is `True` exactly when the gateway returned a readable verdict on this content: one of the values above except `RATE_LIMITED`, together with the trace the gateway records for every verdict (`trace_id`). Every other answer is `BLOCK` with `checked=False` and a `reason` that starts with `gateway_error: not checked:` and names the answer (`decision …, HTTP …`): the SDK's `ERROR` (an answer it cannot read, a decision value it does not know), a rate limit, an empty answer or an error body (its message, code and request id are kept in `reason`). `reason` is always text.
 
 `ANONYMIZED` and `REDACTED` need `palveron-sdk` 1.2.0 or newer. With `palveron-sdk` 1.1.0 the SDK reports both as `ERROR`, so the tool returns `BLOCK` (no `modified_content`), as before.
 
