@@ -1,17 +1,17 @@
-"""Social Agent — X / Telegram posting with toxicity, PII, and disclaimer governance.
+"""Social Agent — X / Telegram posting with a Palveron check between draft and post.
 
 flare-ai-kit's Social Engine connects to X, Telegram, Farcaster, and Slack.
 This example wires Palveron governance between *draft* and *post*:
 
-* **Toxicity / harassment** — block before sending; public channels get a
-  stricter bar than internal Slack.
-* **PII** — block or redact addresses, emails, account numbers.
-* **Unlicensed financial advice** — modify drafts to include a regulatory
-  disclaimer, or block in jurisdictions where the project is not licensed.
+* **Personal data and credentials** — Palveron's built-in protection masks
+  them (``ANONYMIZED`` / ``REDACTED``); the agent posts ``modified_content``.
+* **Your own rules** — anything else the post must not contain (for example
+  investment advice) is a rule you create in your Palveron project; it
+  answers ``BLOCK``, ``REQUIRE_APPROVAL``, ``MODIFY`` or ``FLAGGED`` as you set it.
 
 The example is deliberately small: one tool to govern, one tool to post.
-The interesting work happens in the policy bundle on the Palveron side, not
-in the agent instructions.
+What is checked is decided by the rules of your Palveron project, not by the
+agent instructions.
 
 Requires::
 
@@ -86,7 +86,7 @@ def build_agent(channel: str = "x.com") -> object:
             "1. Draft the post.\n"
             "2. Call palveron_governance(content=<draft>).\n"
             "3. If decision == 'ALLOW' or 'FLAGGED', post via the channel tool.\n"
-            "4. If decision == 'MODIFY', post modified_content verbatim.\n"
+            "4. If decision is 'MODIFY', 'ANONYMIZED' or 'REDACTED', post modified_content verbatim.\n"
             "5. If decision == 'BLOCK' or 'REQUIRE_APPROVAL', do not post; "
             "respond with the trace_id and reason and stop."
         ),
@@ -107,10 +107,10 @@ def demonstrate_post_flow() -> int:
 
     result = governance_tool.verify(draft, metadata={"action": "x_post"})
     logger.info(
-        "decision=%s trace=%s policies=%s",
+        "decision=%s checked=%s trace=%s",
         result.decision,
+        result.checked,
         result.trace_id,
-        result.policy_violations,
     )
 
     if result.blocked:
@@ -122,7 +122,7 @@ def demonstrate_post_flow() -> int:
         return 0
 
     text_to_post = (
-        result.modified_content if result.decision == "MODIFY" and result.modified_content else draft
+        result.modified_content if result.masked and result.modified_content else draft
     )
     receipt = post_to_x(text_to_post)
     logger.info("Posted: %s -> %s", receipt.channel, receipt.external_id)

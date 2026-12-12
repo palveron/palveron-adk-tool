@@ -11,7 +11,7 @@
 
 ## Why Governance for Flare Agents?
 
-flare-ai-kit ships agents inside Intel TDX with remote attestation. That guarantees **code integrity** — the binary that ran is the binary you signed off on. It does *not* constrain **what the agent says or does** inside that trusted boundary. PII in a tool result, a swap above the per-call budget, a social post that crosses the financial-advice line — those are governance concerns. This package lets your agent ask Palveron, on demand, whether a specific piece of content is allowed to go out.
+flare-ai-kit ships agents inside Intel TDX with remote attestation. That guarantees **code integrity** — the binary that ran is the binary you signed off on. It does *not* constrain **what the agent says or does** inside that trusted boundary. Personal data in a tool result, a credential in a draft, a post your own rules forbid — those are governance concerns. This package lets your agent ask Palveron, on demand, whether a specific piece of content is allowed to go out.
 
 ## Installation
 
@@ -43,7 +43,7 @@ agent = LlmAgent(
 )
 ```
 
-The agent now has a `palveron_governance` tool it can call during reasoning. Every call returns a typed `GovernanceResult` with a decision, a `trace_id`, and an `attestation_status` that flips from `PENDING` to `ANCHORED` once the trace lands on Coston2 / Flare mainnet.
+The agent now has a `palveron_governance` tool it can call during reasoning. Every call returns a typed `GovernanceResult` with a decision, a `trace_id`, `checked` (whether the gateway returned a verdict), and `attestation_status` — the gateway's anchoring state of the trace at answer time (`PENDING`, `ANCHORED`, `LOCAL_ONLY`, `FAILED`, `SKIPPED`, or `None` when unknown). When Flare anchoring is active for your project, the gateway anchors traces on the Flare network set there (Coston2 by default) at the interval set there.
 
 ## Architecture
 
@@ -67,27 +67,28 @@ The agent now has a `palveron_governance` tool it can call during reasoning. Eve
        ┌──────────────────────────┐
        │  Palveron Gateway (NGE)  │  decision + trace_id
        └────────────┬─────────────┘
-                    │ 30–60 s batch
+                    │ if anchoring is active
+                    │ for the project
                     ▼
        ┌──────────────────────────┐
-       │  Palveron Notary on      │
-       │  Coston2 / Flare mainnet │
+       │  Palveron Notary on the  │
+       │  Flare network set there │
        └──────────────────────────┘
 ```
 
 ## Use Cases
 
 ### DeFi (SparkDEX / OpenOcean)
-Verify draft swap transactions before signing — budget caps, asset allowlists, PII redaction on user-facing receipts. See [`examples/defi_trading_agent.py`](examples/defi_trading_agent.py) for a three-hop governed swap flow.
+Verify draft swap transactions before signing and mask personal data on user-facing receipts. Palveron ships no trading limits; a limit on what the agent may trade is a rule you create in your Palveron project. See [`examples/defi_trading_agent.py`](examples/defi_trading_agent.py) for a three-hop governed swap flow.
 
 ### Social (X / Telegram / Farcaster / Slack)
-Toxicity, PII, and unlicensed-financial-advice checks before posting. Drafts that hit the disclaimer policy come back as `MODIFY` with a regulator-friendly version; drafts that fail safety come back as `BLOCK` with a `trace_id` for the review queue. See [`examples/social_agent.py`](examples/social_agent.py).
+Check drafts before posting. Personal data and credentials are masked by Palveron's built-in protection (`ANONYMIZED` / `REDACTED`, post `modified_content`); anything else a post must not contain, such as investment advice, is a rule you create in your Palveron project, answering `BLOCK`, `REQUIRE_APPROVAL`, `MODIFY` or `FLAGGED` as you set it. See [`examples/social_agent.py`](examples/social_agent.py).
 
 ### RAG over Flare Developer Hub
 Govern *retrieved* documents — a Qdrant index that mixes public docs with internal runbooks needs PII detection on the retrieval result, not on the prompt. Pair `palveron-adk-tool` with `palveron-google-adk`'s `after_tool_callback` for this.
 
 ### FDC (Web2Json / EVMTransaction)
-Restrict which attestation types and source URLs the agent is allowed to request, and block requests that carry credentials in headers or body before they reach the verifier round.
+Send attestation requests through the tool before they reach the verifier round: credentials in headers or body come back masked (`REDACTED`); which attestation types and source URLs are allowed is a rule you create in your Palveron project.
 
 ## Configuration
 
@@ -95,30 +96,37 @@ Restrict which attestation types and source URLs the agent is allowed to request
 GovernanceConfig(
     api_key="pv_live_...",                 # required; load from secret manager
     base_url="https://gateway.palveron.com",
-    fail_open=True,                        # True → community; False → DORA/healthcare
+    fail_open=True,                        # only for an unreachable gateway; False → DORA/healthcare
     timeout_seconds=5.0,
     agent_id="flare-defi-agent-001",
     metadata={"source": "flare-ai-kit", "protocol": "sparkdex"},
 )
 ```
 
-`fail_open` semantics:
-- `True` — gateway errors return `ALLOW` with `reason="gateway_error: ..."`, the agent proceeds.
-- `False` — gateway errors return `BLOCK`, the agent must not proceed. Use for regulated entities; never trade compliance for uptime.
+`agent_id` is sent as `metadata["agent_id"]`, so the gateway assigns the trace to that agent of your project (it overrides an `agent_id` key in `metadata`).
+
+`fail_open` applies **only** when the gateway cannot be reached (timeout, network error, open circuit breaker, gateway 5xx):
+- `True` — the result is `ALLOW` with `checked=False` and `reason="gateway_error: not checked, gateway not reachable (fail_open): ..."`; the agent proceeds unchecked.
+- `False` — the result is `BLOCK`. Use for regulated entities; never trade compliance for uptime.
+
+Every other error is `BLOCK` with `checked=False`, whatever `fail_open` says: a request the gateway rejects (invalid API key, bad request) and any error before the request is sent (`reason="client_error: not checked, ..."`).
 
 ## GovernanceResult
 
 ```python
 class GovernanceResult(BaseModel):
-    decision: Literal["ALLOW", "BLOCK", "MODIFY", "REQUIRE_APPROVAL", "FLAGGED"]
+    decision: Literal["ALLOW", "BLOCK", "MODIFY", "ANONYMIZED", "REDACTED", "REQUIRE_APPROVAL", "FLAGGED"]
     trace_id: str
-    modified_content: str | None
+    modified_content: str | None   # for MODIFY, ANONYMIZED, REDACTED
     reason: str | None
-    policy_violations: list[str]
-    attestation_status: Literal["PENDING", "ANCHORED", "DISABLED"]
+    checked: bool                  # False when no verdict was obtained
+    policy_violations: list[str] | None   # always None: not reported (see below)
+    attestation_status: Literal["PENDING", "ANCHORED", "LOCAL_ONLY", "FAILED", "SKIPPED"] | None
 
     @property
     def allowed(self) -> bool: ...  # True for ALLOW and FLAGGED
+    @property
+    def masked(self) -> bool: ...   # True for MODIFY, ANONYMIZED, REDACTED
     @property
     def blocked(self) -> bool: ...  # True for BLOCK and REQUIRE_APPROVAL
 ```
@@ -127,13 +135,19 @@ Decision mapping from the gateway:
 
 | Gateway value | Tool decision | Action |
 |---------------|---------------|--------|
-| `ALLOWED` / `ALLOW` / `PASSED` | `ALLOW` | Proceed |
+| `PASSED` (`ALLOWED`) | `ALLOW` | Proceed |
 | `FLAGGED` | `FLAGGED` | Proceed, log |
 | `MODIFIED` | `MODIFY` | Use `modified_content` |
+| `ANONYMIZED` | `ANONYMIZED` | Personal data masked — use `modified_content` |
+| `REDACTED` | `REDACTED` | Credential masked — use `modified_content` |
 | `BLOCKED` | `BLOCK` | Stop |
-| `RATE_LIMITED` | `BLOCK` | Stop, backoff |
+| `RATE_LIMITED` | `BLOCK` | Stop, backoff (`checked=False`) |
 | `PENDING_APPROVAL` | `REQUIRE_APPROVAL` | Pause, route to review |
 | anything else | `BLOCK` | Fail-closed |
+
+`ANONYMIZED` and `REDACTED` need `palveron-sdk` 1.2.0 or newer. With `palveron-sdk` 1.1.0 the SDK reports both as `ERROR`, so the tool returns `BLOCK` (no `modified_content`), as before.
+
+`policy_violations` is always `None`: the verify answer the SDK reads names no policy IDs, and `None` means "not reported", never "no rule fired". Look the trace up in the Palveron dashboard by `trace_id`.
 
 ## Works with `palveron-google-adk`
 
@@ -150,7 +164,7 @@ A single agent can use both — automatic governance as the floor, explicit gove
 
 ## Compliance
 
-Decisions carry policy IDs that map to the EU AI Act (Art. 14 human oversight, Art. 50 transparency), DORA (Art. 8 ICT risk, Art. 28 third-party risk), GDPR, NIST AI RMF, ISO/IEC 42001, and 7 further frameworks. The full mapping is documented in the [palveron-governance Skill](https://github.com/flare-foundation/flare-ai-skills/tree/main/skills/palveron-governance-skill).
+Every check is recorded as a trace in your Palveron project, retrievable by `trace_id`, and is part of the audit trail your Palveron project keeps. See the [Palveron documentation](https://docs.palveron.com).
 
 ## Requirements
 

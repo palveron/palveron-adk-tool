@@ -28,7 +28,9 @@ Usage::
     )
 
 The tool calls ``POST /api/v1/verify`` synchronously. Decisions are translated
-into a typed :class:`~palveron_adk_tool.models.GovernanceResult`.
+into a typed :class:`~palveron_adk_tool.models.GovernanceResult`. ``agent_id``
+is sent as ``metadata["agent_id"]``; ``fail_open`` only covers an unreachable
+gateway, and such a result carries ``checked=False``.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from .models import GovernanceConfig, GovernanceResult
 logger = logging.getLogger("palveron_adk_tool")
 
 # Mapping from raw gateway decisions to the action-oriented set the tool exposes.
+# A value not listed here (e.g. the SDK's ERROR) is BLOCK.
 _DECISION_MAP: dict[str, str] = {
     "ALLOW": "ALLOW",
     "ALLOWED": "ALLOW",
@@ -49,12 +52,25 @@ _DECISION_MAP: dict[str, str] = {
     "FLAGGED": "FLAGGED",
     "MODIFIED": "MODIFY",
     "MODIFY": "MODIFY",
+    "ANONYMIZED": "ANONYMIZED",
+    "REDACTED": "REDACTED",
     "BLOCK": "BLOCK",
     "BLOCKED": "BLOCK",
     "RATE_LIMITED": "BLOCK",
     "PENDING_APPROVAL": "REQUIRE_APPROVAL",
     "REQUIRE_APPROVAL": "REQUIRE_APPROVAL",
 }
+
+# Decisions whose content the tool hands back as ``modified_content``.
+_MASKED = ("MODIFY", "ANONYMIZED", "REDACTED")
+
+# Gateway anchoring states (``flare_status``) the result reports as such.
+_ATTESTATION_STATES = ("PENDING", "ANCHORED", "LOCAL_ONLY", "FAILED", "SKIPPED")
+
+# ``PalveronError.code`` values that mean the gateway could not be reached or
+# could not answer (palveron-sdk 1.1.0 and newer). Only these fall under
+# ``fail_open``; every other error is BLOCK.
+_UNREACHABLE_CODES = frozenset({"TIMEOUT", "NETWORK_ERROR", "CIRCUIT_OPEN", "SERVER_ERROR", "MAX_RETRIES"})
 
 
 class PalveronGovernanceTool:
@@ -94,7 +110,7 @@ class PalveronGovernanceTool:
         *,
         metadata: dict[str, Any] | None = None,
     ) -> GovernanceResult:
-        """Verify ``content`` against the configured Palveron policy bundle.
+        """Verify ``content`` against the rules of your Palveron project.
 
         This is the method the ADK runtime invokes when the agent calls
         ``palveron_governance``. It is also safe to call directly from
@@ -110,10 +126,20 @@ class PalveronGovernanceTool:
             :class:`GovernanceResult` with action-oriented ``decision``.
         """
         merged_metadata = {**self._config.metadata, **(metadata or {})}
+        if self._config.agent_id:
+            # The gateway assigns the trace to an agent of the project through
+            # ``metadata["agent_id"]`` — understood by every palveron-sdk version.
+            merged_metadata["agent_id"] = self._config.agent_id
 
+        # Anything that fails before the request is sent is a client-side
+        # error: never covered by ``fail_open``, always BLOCK.
         try:
             client = self._get_client()
             request = self._build_request(content, merged_metadata)
+        except Exception as exc:  # noqa: BLE001 — any failure here means nothing was sent
+            return self._client_error(exc)
+
+        try:
             response = client.verify(request)
         except Exception as exc:  # noqa: BLE001 — gateway/client surface is broad
             return self._handle_error(exc)
@@ -149,8 +175,10 @@ class PalveronGovernanceTool:
             Call before posting, signing, or forwarding content that is
             user-visible or has financial/regulatory implications. Inspect
             the returned ``decision`` and only proceed when it is ``ALLOW``
-            or ``FLAGGED``; on ``MODIFY`` use ``modified_content`` verbatim;
-            on ``BLOCK`` or ``REQUIRE_APPROVAL`` halt and surface ``trace_id``.
+            or ``FLAGGED``; on ``MODIFY``, ``ANONYMIZED`` or ``REDACTED`` use
+            ``modified_content`` verbatim; on ``BLOCK`` or ``REQUIRE_APPROVAL``
+            halt and surface ``trace_id``. ``checked`` is False when no
+            verdict was obtained.
 
             Args:
                 content: Text to verify (draft post, transaction summary,
@@ -158,7 +186,8 @@ class PalveronGovernanceTool:
 
             Returns:
                 Dict with keys: ``decision``, ``trace_id``, ``modified_content``,
-                ``reason``, ``policy_violations``, ``attestation_status``.
+                ``reason``, ``checked``, ``policy_violations`` (always None:
+                not reported), ``attestation_status``.
             """
             result = verify(content)
             return result.model_dump()
@@ -202,49 +231,60 @@ class PalveronGovernanceTool:
                 "pip install palveron-sdk"
             ) from exc
 
-        kwargs: dict[str, Any] = {"prompt": content, "metadata": metadata}
-        if self._config.agent_id:
-            kwargs["agent_external_id"] = self._config.agent_id
-        return VerifyRequest(**kwargs)
+        return VerifyRequest(prompt=content, metadata=metadata)
 
     def _translate_response(self, response: Any) -> GovernanceResult:
         raw_decision = self._extract_decision(response)
         decision = _DECISION_MAP.get(raw_decision, "BLOCK")
         modified = getattr(response, "output", None) or getattr(response, "modified_content", None)
-        if decision != "MODIFY":
+        if decision not in _MASKED:
             modified = None
 
-        attestation_status = "PENDING"
-        attestation = getattr(response, "attestation", None)
-        if attestation is not None:
-            status = getattr(attestation, "status", None) or (
-                attestation.get("status") if isinstance(attestation, dict) else None
-            )
-            if isinstance(status, str) and status in ("PENDING", "ANCHORED", "DISABLED"):
-                attestation_status = status
+        flare_status = getattr(response, "flare_status", None)
+        attestation_status = (
+            flare_status.upper()
+            if isinstance(flare_status, str) and flare_status.upper() in _ATTESTATION_STATES
+            else None
+        )
 
         return GovernanceResult(
             decision=decision,  # type: ignore[arg-type]
             trace_id=str(getattr(response, "trace_id", "") or ""),
             modified_content=modified,
             reason=getattr(response, "reason", None),
-            policy_violations=self._extract_policy_ids(response),
+            # A 429 is no verdict on the content.
+            checked=raw_decision != "RATE_LIMITED",
             attestation_status=attestation_status,  # type: ignore[arg-type]
         )
 
-    def _handle_error(self, exc: Exception) -> GovernanceResult:
-        if self._config.fail_open:
-            logger.warning("Palveron gateway error, fail-open: %s", exc)
-            return GovernanceResult(
-                decision="ALLOW",
-                trace_id="",
-                reason=f"gateway_error: {exc}",
-            )
-        logger.error("Palveron gateway error, fail-closed: %s", exc)
+    def _client_error(self, exc: Exception) -> GovernanceResult:
+        logger.error("Palveron request not sent, blocked: %s", exc)
         return GovernanceResult(
             decision="BLOCK",
             trace_id="",
-            reason=f"gateway_error: {exc}",
+            reason=f"client_error: not checked, request not sent: {type(exc).__name__}: {exc}",
+        )
+
+    def _handle_error(self, exc: Exception) -> GovernanceResult:
+        if not _gateway_unreachable(exc):
+            logger.error("Palveron verify failed, blocked: %s", exc)
+            return GovernanceResult(
+                decision="BLOCK",
+                trace_id="",
+                reason=f"gateway_error: not checked: {exc}",
+            )
+        if self._config.fail_open:
+            logger.warning("Palveron gateway not reachable, fail-open (not checked): %s", exc)
+            return GovernanceResult(
+                decision="ALLOW",
+                trace_id="",
+                reason=f"gateway_error: not checked, gateway not reachable (fail_open): {exc}",
+            )
+        logger.error("Palveron gateway not reachable, fail-closed: %s", exc)
+        return GovernanceResult(
+            decision="BLOCK",
+            trace_id="",
+            reason=f"gateway_error: not checked, gateway not reachable: {exc}",
         )
 
     @staticmethod
@@ -256,19 +296,12 @@ class PalveronGovernanceTool:
         value = getattr(decision, "value", decision)
         return str(value).upper()
 
-    @staticmethod
-    def _extract_policy_ids(response: Any) -> list[str]:
-        findings = (
-            getattr(response, "findings", None)
-            or getattr(response, "policy_results", None)
-            or []
-        )
-        ids: list[str] = []
-        for finding in findings:
-            if isinstance(finding, dict):
-                fid = finding.get("policy_id") or finding.get("id")
-            else:
-                fid = getattr(finding, "policy_id", None) or getattr(finding, "id", None)
-            if isinstance(fid, str):
-                ids.append(fid)
-        return ids
+
+def _gateway_unreachable(exc: Exception) -> bool:
+    """True when ``exc`` is a palveron-sdk error that says the gateway could not
+    be reached or could not answer — the only case ``fail_open`` covers."""
+    try:
+        from palveron import PalveronError
+    except ImportError:
+        return False
+    return isinstance(exc, PalveronError) and getattr(exc, "code", None) in _UNREACHABLE_CODES

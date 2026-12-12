@@ -1,4 +1,4 @@
-"""Governed Flare Agent — FTSO prices + Palveron governance + Coston2 attestation.
+"""Governed Flare Agent — FTSO prices + Palveron governance.
 
 A minimal, copy-and-adapt showcase that demonstrates the explicit-governance
 pattern of ``palveron-adk-tool``:
@@ -8,8 +8,10 @@ pattern of ``palveron-adk-tool``:
 3. Before *any* user-facing action, the agent is instructed to call
    ``palveron_governance(content=...)`` and only proceed when the decision is
    ``ALLOW`` (or ``FLAGGED`` — advisory).
-4. Every check produces a ``trace_id`` that Palveron batches into a Merkle
-   tree and anchors on Coston2 / Flare mainnet within 30–60 seconds.
+4. Every check produces a ``trace_id``. When Flare anchoring is active for
+   your Palveron project, the gateway anchors the trace on the Flare network
+   set there (Coston2 by default) at the interval set there;
+   ``attestation_status`` reports the state at answer time.
 
 Run this file as a script to see the governance flow without spinning up a
 real Gemini key — the agent harness is constructed in ``build_agent`` and the
@@ -84,8 +86,8 @@ def build_agent() -> object:
                 "engine": "ecosystem",
                 "agent_kind": "showcase",
             },
-            # Community-default: never block the agent when the gateway is unreachable.
-            # Set to False for DORA-regulated deployments.
+            # Let the agent proceed, visibly unchecked (checked=False), only when the
+            # gateway cannot be reached. Set to False for DORA-regulated deployments.
             fail_open=True,
         )
     )
@@ -97,8 +99,8 @@ def build_agent() -> object:
             "You are a Flare ecosystem assistant. You may quote FLR/USD via "
             "ftso_get_price. Before producing any user-visible message, call "
             "palveron_governance(content=<your draft>) and only emit the draft "
-            "when decision is 'ALLOW' or 'FLAGGED'. On 'MODIFY', use "
-            "modified_content verbatim. On 'BLOCK' or 'REQUIRE_APPROVAL', "
+            "when decision is 'ALLOW' or 'FLAGGED'. On 'MODIFY', 'ANONYMIZED' or "
+            "'REDACTED', use modified_content verbatim. On 'BLOCK' or 'REQUIRE_APPROVAL', "
             "tell the user the request cannot be fulfilled and surface trace_id."
         ),
         tools=[governance_tool.as_tool(), ftso_get_price],
@@ -131,8 +133,9 @@ def demonstrate_governance_flow() -> None:
     logger.info("Draft message: %s", draft)
     result = governance_tool.verify(draft, metadata={"action": "user_quote_response"})
     logger.info(
-        "Governance decision=%s trace_id=%s attestation=%s",
+        "Governance decision=%s checked=%s trace_id=%s attestation=%s",
         result.decision,
+        result.checked,
         result.trace_id,
         result.attestation_status,
     )
@@ -140,8 +143,8 @@ def demonstrate_governance_flow() -> None:
     if result.blocked:
         logger.warning("Blocked: %s (trace %s)", result.reason, result.trace_id)
         return
-    if result.decision == "MODIFY" and result.modified_content:
-        logger.info("Using redacted draft: %s", result.modified_content)
+    if result.masked and result.modified_content:
+        logger.info("Using masked draft: %s", result.modified_content)
         return
     logger.info("Allowed; emitting draft to user.")
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "palveron-adk-tool"
-version = "1.1.0"
+version = "1.2.0"
 description = "AI Governance tool for Flare AI agents — policy enforcement, PII detection, blockchain attestation via Google ADK"
 readme = "README.md"
 license = { text = "MIT" }

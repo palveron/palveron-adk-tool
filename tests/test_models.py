@@ -48,7 +48,7 @@ def test_result_allow_and_flagged_are_allowed() -> None:
 
 
 def test_result_block_and_require_approval_are_blocked() -> None:
-    block = GovernanceResult(decision="BLOCK", trace_id="tr_3", reason="policy.budget")
+    block = GovernanceResult(decision="BLOCK", trace_id="tr_3", reason="rule.swap_limit")
     approval = GovernanceResult(decision="REQUIRE_APPROVAL", trace_id="tr_4")
     assert block.blocked is True
     assert approval.blocked is True
@@ -61,17 +61,26 @@ def test_result_modify_carries_modified_content() -> None:
         decision="MODIFY",
         trace_id="tr_5",
         modified_content="<EMAIL> redacted",
-        policy_violations=["pii.email"],
     )
     assert result.allowed is False
     assert result.blocked is False
+    assert result.masked is True
     assert result.modified_content == "<EMAIL> redacted"
-    assert "pii.email" in result.policy_violations
 
 
-def test_result_attestation_status_default() -> None:
+def test_result_defaults_claim_nothing() -> None:
+    # A result built without gateway data reports no check, no attestation
+    # state and no policy list — never PENDING or an empty list as if read.
     result = GovernanceResult(decision="ALLOW", trace_id="tr_6")
-    assert result.attestation_status == "PENDING"
+    assert result.checked is False
+    assert result.attestation_status is None
+    assert result.policy_violations is None
+
+
+def test_result_rejects_disabled_attestation_state() -> None:
+    # The gateway has no DISABLED state; LOCAL_ONLY says "not anchored".
+    with pytest.raises(ValidationError):
+        GovernanceResult(decision="ALLOW", trace_id="tr_8", attestation_status="DISABLED")  # type: ignore[arg-type]
 
 
 def test_result_rejects_unknown_decision() -> None:

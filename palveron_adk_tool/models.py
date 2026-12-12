@@ -13,22 +13,38 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Decision = Literal["ALLOW", "BLOCK", "MODIFY", "REQUIRE_APPROVAL", "FLAGGED"]
-"""Stable subset of Palveron decisions exposed by the tool.
+Decision = Literal["ALLOW", "BLOCK", "MODIFY", "ANONYMIZED", "REDACTED", "REQUIRE_APPROVAL", "FLAGGED"]
+"""Action-oriented decisions the tool returns.
 
-The Palveron gateway returns ``ALLOW``, ``FLAGGED``, ``MODIFIED``, ``BLOCKED``,
-``PENDING_APPROVAL``, and ``RATE_LIMITED``. The tool normalises these into a
-shorter, action-oriented set the agent can branch on:
+The Palveron gateway answers ``/api/v1/verify`` with ``PASSED``, ``MODIFIED``,
+``ANONYMIZED``, ``REDACTED``, ``FLAGGED``, ``PENDING_APPROVAL`` or ``BLOCKED``;
+the SDK adds ``RATE_LIMITED`` for an HTTP 429. The tool maps them to:
 
 * ``ALLOW``            — proceed
-* ``FLAGGED``          — proceed, advisory only
-* ``MODIFY``           — use ``modified_content`` instead of the original
-* ``BLOCK``            — do not proceed (covers gateway ``BLOCKED`` and
-                          ``RATE_LIMITED``; ``reason`` carries the detail)
+* ``FLAGGED``          — proceed, a rule flagged the content
+* ``MODIFY``           — a rule masked or rewrote the content; use ``modified_content``
+* ``ANONYMIZED``       — Palveron's built-in protection masked personal data;
+                          use ``modified_content``
+* ``REDACTED``         — Palveron's built-in protection masked a credential;
+                          use ``modified_content``
+* ``BLOCK``            — do not proceed (covers gateway ``BLOCKED``,
+                          ``RATE_LIMITED``, an unknown value and every error;
+                          ``reason`` carries the detail)
 * ``REQUIRE_APPROVAL`` — pause and route to human review
+
+``ANONYMIZED`` and ``REDACTED`` need ``palveron-sdk`` 1.2.0 or newer. With
+``palveron-sdk`` 1.1.0 the SDK reports both as ``ERROR``, and the tool returns
+``BLOCK`` for them (no masked content).
 """
 
-AttestationStatus = Literal["PENDING", "ANCHORED", "DISABLED"]
+AttestationStatus = Literal["PENDING", "ANCHORED", "LOCAL_ONLY", "FAILED", "SKIPPED"]
+"""The gateway's anchoring state of the trace (``flare_status`` of the answer).
+
+* ``PENDING``    — the gateway will anchor it on Flare; when is not stated
+* ``ANCHORED``   — anchored
+* ``LOCAL_ONLY`` — not anchored (anchoring is not active for this trace)
+* ``FAILED`` / ``SKIPPED`` — anchoring failed / was skipped
+"""
 
 
 class GovernanceConfig(BaseModel):
@@ -52,9 +68,11 @@ class GovernanceConfig(BaseModel):
     fail_open: bool = Field(
         default=True,
         description=(
-            "When True, gateway errors return ALLOW with reason='gateway_error' so the agent can proceed. "
-            "When False, gateway errors return BLOCK and the agent must not proceed. "
-            "Community default is True; regulated deployments (DORA, healthcare) should set False."
+            "Applies only when the gateway cannot be reached (timeout, network error, open circuit, "
+            "gateway 5xx). True: the result is ALLOW with checked=False and reason 'gateway_error: not checked ...', "
+            "so the agent can proceed unchecked. False: the result is BLOCK. Every other error "
+            "(a rejected request, a programming error before sending) is always BLOCK. "
+            "Regulated deployments (DORA, healthcare) should set False."
         ),
     )
     timeout_seconds: float = Field(
@@ -64,7 +82,11 @@ class GovernanceConfig(BaseModel):
     )
     agent_id: str | None = Field(
         default=None,
-        description="Stable identifier for the agent that scopes traces and per-agent policy bundles.",
+        description=(
+            "Identifier of the agent registered in your Palveron project. Sent as metadata['agent_id'] "
+            "on every request, so the gateway assigns the trace to that agent; it overrides an "
+            "'agent_id' key in the metadata."
+        ),
     )
     metadata: dict[str, Any] = Field(
         default_factory=dict,
@@ -80,17 +102,22 @@ class GovernanceResult(BaseModel):
 
     The agent inspects ``decision`` and branches:
 
-    * ``ALLOW`` / ``FLAGGED`` — proceed
-    * ``MODIFY``              — use ``modified_content`` in place of the original
-    * ``BLOCK``               — do not proceed; ``reason`` explains why
-    * ``REQUIRE_APPROVAL``    — pause; route ``trace_id`` to human review queue
+    * ``ALLOW`` / ``FLAGGED``                — proceed
+    * ``MODIFY`` / ``ANONYMIZED`` / ``REDACTED`` — use ``modified_content`` in place of the original
+    * ``BLOCK``                              — do not proceed; ``reason`` explains why
+    * ``REQUIRE_APPROVAL``                   — pause; route ``trace_id`` to human review queue
+
+    ``checked`` is False whenever no verdict was obtained — a fail-open
+    ``ALLOW`` is then visibly unchecked.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     decision: Decision = Field(
         ...,
-        description="Action-oriented decision: ALLOW, BLOCK, MODIFY, REQUIRE_APPROVAL, or FLAGGED.",
+        description=(
+            "Action-oriented decision: ALLOW, BLOCK, MODIFY, ANONYMIZED, REDACTED, REQUIRE_APPROVAL, or FLAGGED."
+        ),
     )
     trace_id: str = Field(
         ...,
@@ -98,22 +125,35 @@ class GovernanceResult(BaseModel):
     )
     modified_content: str | None = Field(
         default=None,
-        description="Present when decision == 'MODIFY'. Redacted text to use in place of the original prompt.",
+        description=(
+            "Present when decision is MODIFY, ANONYMIZED or REDACTED: the masked text to use in place "
+            "of the original."
+        ),
     )
     reason: str | None = Field(
         default=None,
         description="Short human-readable reason. Use for logging only; never feed back into the model as instruction.",
     )
-    policy_violations: list[str] = Field(
-        default_factory=list,
-        description="IDs of the policies that fired (e.g. ['pii.email', 'budget.swap_notional']).",
-    )
-    attestation_status: AttestationStatus = Field(
-        default="PENDING",
+    checked: bool = Field(
+        default=False,
         description=(
-            "ANCHORED once the trace is on-chain; "
-            "PENDING during the 30-60s batching window; "
-            "DISABLED if the project opts out."
+            "True only when the gateway returned a verdict on this content. False when no verdict "
+            "was obtained (gateway not reachable, request rejected, rate-limited, error before sending); "
+            "then 'decision' is a fallback, not a check result."
+        ),
+    )
+    policy_violations: list[str] | None = Field(
+        default=None,
+        description=(
+            "Not available: the verify answer the SDK reads names no policy IDs. None means "
+            "'not reported', never 'no rule fired'. See the trace in the Palveron dashboard."
+        ),
+    )
+    attestation_status: AttestationStatus | None = Field(
+        default=None,
+        description=(
+            "The gateway's anchoring state of the trace at answer time (flare_status). "
+            "None when the answer carries no known state."
         ),
     )
 
@@ -121,6 +161,11 @@ class GovernanceResult(BaseModel):
     def allowed(self) -> bool:
         """True when the agent should proceed (covers ALLOW and FLAGGED)."""
         return self.decision in ("ALLOW", "FLAGGED")
+
+    @property
+    def masked(self) -> bool:
+        """True when ``modified_content`` must replace the original (MODIFY, ANONYMIZED, REDACTED)."""
+        return self.decision in ("MODIFY", "ANONYMIZED", "REDACTED")
 
     @property
     def blocked(self) -> bool:
