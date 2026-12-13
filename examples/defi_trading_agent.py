@@ -1,14 +1,15 @@
-"""DeFi Trading Agent — FTSO + SparkDEX with PII and budget governance.
+"""DeFi Trading Agent — FTSO + SparkDEX with three governance checks.
 
-A SparkDEX trading flow with three governance hops:
+A SparkDEX trading flow that sends three texts to Palveron:
 
-1. **Pre-quote check** — the user request is verified to make sure it is not
-   asking for unlicensed financial advice and does not contain PII.
-2. **Pre-trade check** — the draft transaction summary is verified against
-   the budget and asset-allowlist policies (e.g. swap notional ≤ $5k per call,
-   FLR/USDC/USDT only).
-3. **Post-trade redaction** — the user-facing receipt is verified so that
-   wallet addresses or memo PII do not leak into the chat history.
+1. **Pre-quote check** — the raw user request. Palveron's built-in protection
+   masks personal data and credentials (``ANONYMIZED`` / ``REDACTED``); any
+   further restriction comes from rules you create in your Palveron project.
+2. **Pre-trade check** — the draft transaction summary, checked against the
+   rules of your project. Palveron ships no trading limits: a limit on what
+   the agent may trade is a rule you create yourself.
+3. **Post-trade check** — the user-facing receipt, so personal data the
+   built-in protection masks does not reach the chat history.
 
 The agent never signs on behalf of the user — it produces a draft transaction
 the user signs in their own wallet. This is the pattern Flare projects use
@@ -86,11 +87,11 @@ def _build_governance_tool() -> PalveronGovernanceTool:
 def _govern(tool: PalveronGovernanceTool, content: str, *, hop: str) -> GovernanceResult:
     result = tool.verify(content, metadata={"hop": hop})
     logger.info(
-        "[%s] decision=%s trace=%s policies=%s",
+        "[%s] decision=%s checked=%s trace=%s",
         hop,
         result.decision,
+        result.checked,
         result.trace_id,
-        result.policy_violations,
     )
     return result
 
@@ -139,9 +140,9 @@ def demonstrate_trade_flow() -> int:
         logger.error("Pre-quote blocked: %s (trace %s)", pre_quote.reason, pre_quote.trace_id)
         return 0
 
-    # Use modified content if the gateway redacted the wallet address.
+    # Use the masked text when Palveron masked something (MODIFY / ANONYMIZED / REDACTED).
     cleaned_request = (
-        pre_quote.modified_content if pre_quote.decision == "MODIFY" and pre_quote.modified_content else user_request
+        pre_quote.modified_content if pre_quote.masked and pre_quote.modified_content else user_request
     )
     logger.info("Working request: %s", cleaned_request)
 
@@ -164,14 +165,14 @@ def demonstrate_trade_flow() -> int:
         logger.error("Pre-trade blocked: %s (trace %s)", pre_trade.reason, pre_trade.trace_id)
         return 0
 
-    # Hop 3: post-trade receipt redaction.
+    # Hop 3: post-trade receipt check.
     receipt = (
         f"Receipt: signed by {draft.user_wallet} — swap {draft.sell_token} -> {draft.buy_token} "
         f"for ${draft.sell_amount_usd:.2f}. Route: {draft.route}."
     )
     post_trade = _govern(governance_tool, receipt, hop="post_trade")
     final_receipt = (
-        post_trade.modified_content if post_trade.decision == "MODIFY" and post_trade.modified_content else receipt
+        post_trade.modified_content if post_trade.masked and post_trade.modified_content else receipt
     )
     logger.info("User-facing receipt: %s", final_receipt)
     return 0
